@@ -22,7 +22,8 @@ int (*v4l2_vid_cb)(char, hal_vidstream*);
 #include <unistd.h>
 
 #define V4L2_CHN_NUM 4
-#define V4L2_BUF_NUM 4
+#define V4L2_BUF_NUM 6	/* raw: encoding and sending can take longer than a frame */
+#define V4L2_CODED_NUM 2
 #define V4L2_OSD_NUM 32
 #define V4L2_DEV_NUM 64
 #define V4L2_WAIT_MS 2000
@@ -69,6 +70,14 @@ static char _v4l2_capPath[32], _v4l2_h264Path[32], _v4l2_h265Path[32],
 static int _v4l2_cap = -1;
 static unsigned int _v4l2_width, _v4l2_height, _v4l2_stride, _v4l2_size;
 static unsigned int _v4l2_capCount;
+/* The raw format capture and encoders share, and its lines per frame */
+static unsigned int _v4l2_fourcc;
+static struct v4l2_pix_format _v4l2_format;
+
+static unsigned int v4l2_lines(void)
+{
+    return _v4l2_fourcc == V4L2_PIX_FMT_NV12 ? _v4l2_height * 3 / 2 : _v4l2_height;
+}
 static v4l2_map _v4l2_capMap[V4L2_BUF_NUM];
 
 static pthread_mutex_t _v4l2_pipeLock = PTHREAD_MUTEX_INITIALIZER;
@@ -162,11 +171,13 @@ static void v4l2_release_buffers(int fd, unsigned int type, unsigned int memory)
     v4l2_ioctl(fd, VIDIOC_REQBUFS, &req);
 }
 
-int v4l2_system_identify(void)
+static int v4l2_find(unsigned int fourcc)
 {
     const char *override = getenv("DIVINUS_V4L2_CAPTURE");
     char card[32] = {0};
 
+    _v4l2_fourcc = fourcc;
+    _v4l2_capPath[0] = _v4l2_h264Path[0] = _v4l2_h265Path[0] = _v4l2_jpegPath[0] = _v4l2_mjpegPath[0] = 0;
     for (unsigned int i = 0; i < V4L2_CHN_NUM; i++) _v4l2_enc[i].fd = -1;
     for (unsigned int i = 0; i < V4L2_OSD_NUM; i++) _v4l2_osd[i].fd = -1;
 
@@ -183,7 +194,7 @@ int v4l2_system_identify(void)
 
         if (!(caps & V4L2_CAP_STREAMING)) {
         } else if (m2m) {
-            if (v4l2_has_format(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_PIX_FMT_NV12)) {
+            if (v4l2_has_format(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT, fourcc)) {
                 const struct { unsigned int fourcc; char *path; } coded[] = {
                     { V4L2_PIX_FMT_H264, _v4l2_h264Path },
                     { V4L2_PIX_FMT_HEVC, _v4l2_h265Path },
@@ -196,7 +207,7 @@ int v4l2_system_identify(void)
             }
         } else if ((caps & V4L2_CAP_VIDEO_CAPTURE) && !_v4l2_capPath[0] &&
             (override ? !strcmp(override, path) : 1) &&
-            v4l2_has_format(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_PIX_FMT_NV12)) {
+            v4l2_has_format(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, fourcc)) {
             strcpy(_v4l2_capPath, path);
             snprintf(card, sizeof(card), "%s", (char*)cap.card);
         }
@@ -216,6 +227,11 @@ int v4l2_system_identify(void)
     isp_thread = NULL;
     vid_thread = v4l2_video_thread;
     return 1;
+}
+
+int v4l2_system_identify(void)
+{
+    return v4l2_find(V4L2_PIX_FMT_NV12) || v4l2_find(V4L2_PIX_FMT_UYVY);
 }
 
 int v4l2_hal_init(void)
@@ -340,7 +356,7 @@ static void v4l2_pipeline_interval(char framerate)
 {
     struct v4l2_streamparm parm = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE };
     struct v4l2_fract best = {0}, fastest = {0};
-    struct v4l2_frmivalenum ival = { .pixel_format = V4L2_PIX_FMT_NV12,
+    struct v4l2_frmivalenum ival = { .pixel_format = _v4l2_fourcc,
         .width = _v4l2_width, .height = _v4l2_height };
 
     if (framerate <= 0) return;
@@ -378,18 +394,19 @@ int v4l2_pipeline_create(short width, short height, char mirror, char flip,
 
     fmt.fmt.pix.width = width;
     fmt.fmt.pix.height = height;
-    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
+    fmt.fmt.pix.pixelformat = _v4l2_fourcc;
     fmt.fmt.pix.field = V4L2_FIELD_NONE;
     if (v4l2_ioctl(_v4l2_cap, VIDIOC_S_FMT, &fmt) ||
-        fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_NV12) {
-        HAL_DANGER("v4l2", "NV12 %dx%d capture is not supported!\n", width, height);
+        fmt.fmt.pix.pixelformat != _v4l2_fourcc) {
+        HAL_DANGER("v4l2", "%.4s %dx%d capture is not supported!\n", (char*)&_v4l2_fourcc, width, height);
         goto failed;
     }
     _v4l2_width = fmt.fmt.pix.width;
     _v4l2_height = fmt.fmt.pix.height;
     _v4l2_stride = fmt.fmt.pix.bytesperline ? fmt.fmt.pix.bytesperline : _v4l2_width;
     _v4l2_size = fmt.fmt.pix.sizeimage;
-    if (_v4l2_size < _v4l2_stride * _v4l2_height * 3 / 2) goto failed;
+    if (_v4l2_size < _v4l2_stride * v4l2_lines()) goto failed;
+    _v4l2_format = fmt.fmt.pix;
     if (_v4l2_width != (unsigned int)width || _v4l2_height != (unsigned int)height)
         HAL_WARNING("v4l2", "Capture adjusted to %ux%u\n", _v4l2_width, _v4l2_height);
 
@@ -416,7 +433,7 @@ int v4l2_pipeline_create(short width, short height, char mirror, char flip,
         goto failed;
     }
 
-    HAL_INFO("v4l2", "Capturing NV12 %ux%u\n", _v4l2_width, _v4l2_height);
+    HAL_INFO("v4l2", "Capturing %.4s %ux%u\n", (char*)&_v4l2_fourcc, _v4l2_width, _v4l2_height);
     return EXIT_SUCCESS;
 
 failed:
@@ -681,18 +698,19 @@ int v4l2_video_create(char index, hal_vidconfig *config)
 
     memset(&fmt, 0, sizeof(fmt));
     fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    fmt.fmt.pix = _v4l2_format;	/* with its colour range and matrix */
     fmt.fmt.pix.width = _v4l2_width;
     fmt.fmt.pix.height = _v4l2_height;
-    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
+    fmt.fmt.pix.pixelformat = _v4l2_fourcc;
     fmt.fmt.pix.bytesperline = _v4l2_stride;
     fmt.fmt.pix.sizeimage = _v4l2_size;
     if (v4l2_ioctl(enc->fd, VIDIOC_S_FMT, &fmt) ||
-        fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_NV12 ||
+        fmt.fmt.pix.pixelformat != _v4l2_fourcc ||
         fmt.fmt.pix.width != _v4l2_width || fmt.fmt.pix.height != _v4l2_height)
         goto failed;
     enc->inStride = fmt.fmt.pix.bytesperline ? fmt.fmt.pix.bytesperline : _v4l2_width;
     enc->inSize = fmt.fmt.pix.sizeimage;
-    if (enc->inSize < enc->inStride * _v4l2_height * 3 / 2) goto failed;
+    if (enc->inSize < enc->inStride * v4l2_lines()) goto failed;
 
     if (config->codec != HAL_VIDCODEC_JPG && config->framerate) {
         struct v4l2_streamparm parm = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT };
@@ -722,7 +740,7 @@ int v4l2_video_create(char index, hal_vidconfig *config)
             &enc->inCount, 0, 0)) goto failed;
     }
 
-    enc->outCount = V4L2_BUF_NUM;
+    enc->outCount = V4L2_CODED_NUM;
     if (v4l2_map_buffers(enc->fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, enc->out,
         &enc->outCount, 0, 1)) goto failed;
 
@@ -933,8 +951,9 @@ static void v4l2_encode(unsigned int index, struct v4l2_buffer *raw)
         in.length = _v4l2_capMap[raw->index].length;
     } else {
         unsigned char *src = _v4l2_capMap[raw->index].data, *dst = enc->in[0].data;
-        for (unsigned int y = 0; y < _v4l2_height * 3 / 2; y++)
-            memcpy(dst + y * enc->inStride, src + y * _v4l2_stride, _v4l2_width);
+        for (unsigned int y = 0; y < v4l2_lines(); y++)
+            memcpy(dst + y * enc->inStride, src + y * _v4l2_stride,
+                _v4l2_width * (_v4l2_fourcc == V4L2_PIX_FMT_NV12 ? 1 : 2));
         in.memory = V4L2_MEMORY_MMAP;
         in.index = 0;
     }
